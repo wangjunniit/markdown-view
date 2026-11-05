@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="360" viewBox="0 0 960 360" role="img" aria-label="架构示意图">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#eef4ff"/>
+      <stop offset="100%" stop-color="#f7f0ff"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2f6feb"/>
+      <stop offset="100%" stop-color="#8b5cf6"/>
+    </linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#2f6feb" flood-opacity="0.14"/>
+    </filter>
+  </defs>
+
+  <rect width="960" height="360" rx="20" fill="url(#bg)"/>
+  <text x="48" y="62" font-family="Segoe UI, Microsoft YaHei UI, sans-serif" font-size="24" font-weight="600" fill="#1f2328">
+    markdown-view 架构
+  </text>
+  <text x="48" y="90" font-family="Segoe UI, Microsoft YaHei UI, sans-serif" font-size="14" fill="#6b7480">
+    Rust · wry · WebView2 · comrak · mermaid.js
+  </text>
+
+  <g font-family="Segoe UI, Microsoft YaHei UI, sans-serif" font-size="14" filter="url(#shadow)">
+    <rect x="48" y="130" width="200" height="88" rx="12" fill="#ffffff" stroke="#c9dcff"/>
+    <text x="72" y="164" fill="#2f6feb" font-weight="600">WebView 界面</text>
+    <text x="72" y="188" fill="#5b6470">目录树 · 阅读视图 · 查看器</text>
+
+    <rect x="288" y="130" width="200" height="88" rx="12" fill="#ffffff" stroke="#d9cffd"/>
+    <text x="312" y="164" fill="#7c4dff" font-weight="600">IPC 通道</text>
+    <text x="312" y="188" fill="#5b6470">JSON 请求 / 事件回传</text>
+
+    <rect x="528" y="130" width="200" height="88" rx="12" fill="#ffffff" stroke="#c9dcff"/>
+    <text x="552" y="164" fill="#2f6feb" font-weight="600">Rust 后端</text>
+    <text x="552" y="188" fill="#5b6470">扫描 · 读取 · comrak</text>
+
+    <rect x="768" y="130" width="144" height="88" rx="12" fill="#ffffff" stroke="#d9cffd"/>
+    <text x="792" y="164" fill="#7c4dff" font-weight="600">本地文件</text>
+    <text x="792" y="188" fill="#5b6470">Markdown / 图片</text>
+  </g>
+
+  <g stroke="url(#accent)" stroke-width="2.4" fill="none" stroke-linecap="round">
+    <path d="M248 174 H 288"/>
+    <path d="M488 174 H 528"/>
+    <path d="M728 174 H 768"/>
+  </g>
+  <g fill="#2f6feb">
+    <circle cx="248" cy="174" r="3.4"/>
+    <circle cx="488" cy="174" r="3.4"/>
+    <circle cx="728" cy="174" r="3.4"/>
+  </g>
+
+  <text x="48" y="292" font-family="Segoe UI, Microsoft YaHei UI, sans-serif" font-size="12.5" fill="#8a929c">
+    页面通过自定义协议 mdview:// 加载，所有资源内嵌在可执行文件中。
+  </text>
+</svg>

@@ -1,0 +1,27 @@
+[package]
+name = "markdown-view"
+version = "0.1.0"
+edition = "2021"
+description = "Markdown 预览器 — 支持可缩放的 Mermaid 图表"
+authors = ["markdown-view"]
+
+[dependencies]
+brotli-decompressor = { version = "6", default-features = false, features = ["std"] }
+comrak = { version = "0.59", default-features = false }
+encoding_rs = "0.8"
+rfd = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tao = "0.37"
+wry = { version = "0.57", features = ["devtools"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[build-dependencies]
+brotli = "9.1.1"
+winresource = "0.1.34"
