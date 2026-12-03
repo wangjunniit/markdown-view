@@ -624,7 +624,11 @@
       window.print();
       return;
     }
+    // 分片挂载还没补齐的话，直接打印会缺掉后半篇
+    if (pendingMount) await pendingMount;
     const pending = countPendingDiagrams();
+    // 代码高亮是懒的，打印前必须补齐，否则打在纸上的是没上色的源码
+    renderAllCode();
     if (pending > 0) {
       const previousStatus = statusWords.textContent;
       setBusy(true, `正在准备 ${pending} 个图表…`);
@@ -678,6 +682,7 @@
   }
 
   function renderWelcome(note) {
+    mountToken += 1; // 取消进行中的分片挂载
     state.doc = null;
     state.currentPath = null;
     state.mode = 'preview';
@@ -690,6 +695,8 @@
     state.diagramErrors = 0;
     state.diagramTotal = 0;
     if (diagramObserver) diagramObserver.disconnect();
+    if (codeObserver) codeObserver.disconnect();
+    codeQueue.length = 0;
     content.hidden = false;
     sourceView.hidden = true;
     content.classList.add('is-welcome');
@@ -797,6 +804,44 @@
     return out;
   }
 
+  /** 当前这棵树按路径建索引，展开折叠目录时不用再递归找节点。 */
+  let treeIndex = new Map();
+
+  function indexTree(nodes, map) {
+    for (const node of nodes) {
+      map.set(node.path, node);
+      if (node.type === 'dir' && node.children) indexTree(node.children, map);
+    }
+    return map;
+  }
+
+  /** 把某个文件所在的各级父目录标记为展开，保证它一定被构建出来。 */
+  function markAncestorsExpanded(nodes, target, chain = []) {
+    for (const node of nodes) {
+      if (node.type === 'dir') {
+        const next = chain.concat(node.path);
+        if (markAncestorsExpanded(node.children || [], target, next)) {
+          for (const p of next) state.expanded.add(p);
+          return true;
+        }
+      } else if (node.path === target) {
+        for (const p of chain) state.expanded.add(p);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** 折叠时省掉了子节点，展开那一刻再补建（只补一次）。 */
+  function materializeGroup(group) {
+    const children = group.querySelector(':scope > .tree-children');
+    if (!children || children.dataset.lazy !== '1') return;
+    const node = treeIndex.get(group.dataset.path);
+    if (!node) return;
+    delete children.dataset.lazy;
+    children.appendChild(buildNodes(node.children || []));
+  }
+
   function buildNodes(nodes) {
     const frag = document.createDocumentFragment();
     for (const node of nodes) {
@@ -818,7 +863,13 @@
 
         const children = document.createElement('div');
         children.className = 'tree-children';
-        children.appendChild(buildNodes(node.children || []));
+        // 折叠的目录先不建子节点：几千个文件的仓库，全建出来要几百毫秒，
+        // 而默认能看到的只有顶层。展开时由 materializeGroup 补上，之后 DOM 与旧实现一致。
+        if (open) {
+          children.appendChild(buildNodes(node.children || []));
+        } else {
+          children.dataset.lazy = '1';
+        }
         group.appendChild(children);
         frag.appendChild(group);
       } else {
@@ -852,6 +903,9 @@
 
     let nodes = state.tree;
     if (state.filter) nodes = filterTree(nodes, state.filter);
+    treeIndex = indexTree(nodes, new Map());
+    // 当前文档所在的各级目录先算作展开，否则它自己那条目压根不会被建出来
+    if (state.currentPath && nodes.length) markAncestorsExpanded(nodes, state.currentPath);
     if (!nodes.length) {
       fileTree.innerHTML = `<div class="filter-empty">${
         state.filter ? '没有匹配的文件' : scanState.running ? '正在扫描目录…' : '这个文件夹中没有 Markdown 文件'
@@ -887,7 +941,13 @@
   function markActiveInTree(path) {
     $$('.tree-file.active', fileTree).forEach((el) => el.classList.remove('active'));
     if (!path) return;
-    const button = $$('.tree-file', fileTree).find((el) => el.dataset.path === path);
+    let button = $$('.tree-file', fileTree).find((el) => el.dataset.path === path);
+    if (!button && state.root) {
+      // 目标在还没展开（因而没建出来）的目录里：重建一次树，
+      // renderTree 会按 currentPath 把那一支提前展开
+      renderTree();
+      button = $$('.tree-file', fileTree).find((el) => el.dataset.path === path);
+    }
     if (!button) return;
     button.classList.add('active');
     state.expanded = new Set(state.expanded);
@@ -1855,6 +1915,8 @@
    */
   function stashCurrentDoc(excludePath) {
     if (!state.doc || !state.currentPath) return;
+    // 分片还没补齐就切走：这份 DOM 是半篇，缓存它等于把残缺存进去
+    if (pendingMount) return;
     if (state.mode === 'edit') return; // 编辑态 DOM 已经被改过，存下来也是错的
     if (excludePath && tabPathKey(excludePath) === tabPathKey(state.currentPath)) return;
     if (content.classList.contains('is-welcome')) return;
@@ -1922,6 +1984,7 @@
    * 不解析 HTML、不重跑 hljs、不重画已经画好的图表，只补上「因为换文档而要重置的东西」。
    */
   function attachCachedDoc(entry, options = {}) {
+    mountToken += 1; // 取消可能还在进行中的分片挂载
     // 换 DOM 之前先记下旧位置的「标题 + 偏移」（与 renderDoc 一致）
     const priorHead =
       options.keepScroll && !options.head && !options.anchor ? snapshotHead() : null;
@@ -1976,8 +2039,9 @@
     paintOutlineList();
     hideBanner();
     syncFindWithContent();
-    // 还没画的图表重新交给观察器（已经画好的卡片上带着 data-ready=1，不用管）
+    // 还没画的图表 / 还没上色的代码块重新交给观察器
     watchPendingDiagrams();
+    watchPendingCode();
     updateDiagramStatus();
 
     cancelScrollAnim();
@@ -2012,6 +2076,14 @@
         inner.innerHTML = loadingMarkup();
       }
       watchDiagram(card);
+    }
+  }
+
+  /** 把挂回正文后还没上色的代码块重新交给观察器。 */
+  function watchPendingCode() {
+    for (const pre of $$('pre', content)) {
+      if (pre.dataset.hl === '1') continue;
+      watchHighlight(pre);
     }
   }
 
@@ -2127,6 +2199,66 @@
     );
   }
 
+  const SPLIT_LIMIT = 400 * 1024; // HTML 超过这个长度才分片
+  const SPLIT_FIRST = 24; // 先挂起来的顶层块数（够铺满首屏）
+  const SPLIT_BATCH = 400; // 之后每帧补齐的块数
+  let mountToken = 0;
+  let pendingMount = null; // 分片还没补齐时，打印前要等它
+
+  /**
+   * 把渲染结果放进正文。超大文档先只挂首屏，其余分帧补齐。
+   *
+   * 一次性挂 14 万节点时，浏览器要先把整篇布局一遍（实测 200ms 以上）才有第一帧；
+   * 拆成几次 append 后，每帧只排新增的那一段，首屏能早几百毫秒出来。
+   * 补齐结束后 DOM 与一次性挂载完全一致，大纲 / 查找 / 滚动 / 打印都不受影响。
+   *
+   * 返回 null 表示没分片（已经同步挂好）；否则返回一个 Promise，resolve 时表示补完。
+   */
+  function mountDocHtml(html, onProgress) {
+    const token = ++mountToken;
+    if (html.length <= SPLIT_LIMIT) {
+      content.innerHTML = html;
+      return null;
+    }
+    const tpl = document.createElement('template');
+    tpl.innerHTML = html;
+    // 只取元素：块之间的空白文本节点对布局没影响，混进来还会让装饰函数拿到非元素
+    const nodes = Array.from(tpl.content.children);
+    const first = nodes.slice(0, SPLIT_FIRST);
+    content.replaceChildren(...first);
+    // 首屏这批要立刻能点 / 能高亮，先装饰
+    if (onProgress) onProgress(first);
+    let i = SPLIT_FIRST;
+    const rest = [];
+    const promise = new Promise((resolve) => {
+      const step = () => {
+        if (token !== mountToken) {
+          resolve(false);
+          return;
+        }
+        const end = Math.min(i + SPLIT_BATCH, nodes.length);
+        const batch = nodes.slice(i, end);
+        i = end;
+        content.append(...batch);
+        // 补的这批先只挂上去：每批都跑一遍装饰会反复触发 IntersectionObserver 的布局，
+        // 首屏省下的时间又还回去了。等补完一次性装饰。
+        for (const el of batch) rest.push(el);
+        if (i < nodes.length) {
+          requestAnimationFrame(step);
+          return;
+        }
+        if (onProgress && rest.length) onProgress(rest);
+        resolve(true);
+      };
+      requestAnimationFrame(step);
+    });
+    pendingMount = promise;
+    promise.then(() => {
+      if (pendingMount === promise) pendingMount = null;
+    });
+    return promise;
+  }
+
   function renderDoc(doc, options = {}) {
     // 换 DOM 之前先记下旧位置的「标题 + 偏移」：编辑保存后同一篇会重渲染，
     // 图表要重新懒渲染，纯像素位置同样会漂（只认显式要求「保持位置」的场景）。
@@ -2161,41 +2293,63 @@
     state.diagramErrors = 0;
     state.diagramTotal = 0;
     if (diagramObserver) diagramObserver.disconnect();
+    if (codeObserver) codeObserver.disconnect();
+    codeQueue.length = 0;
     state.themeEpoch += 1;
 
-    content.innerHTML = doc.html || '';
+    // 分片期间先清掉上一篇的大纲数据，免得滚动高亮拿着旧标题算
+    state.toc = [];
+    state.tocEls = [];
+    state.tocTops = null;
+    state.tocActive = null;
+
+    // 超大文档只挂首屏，其余分帧补齐；补齐后 DOM 与一次性挂载完全一致
+    const streaming = mountDocHtml(doc.html || '', (batch) => enhanceContent(batch));
     paintDocMeta(doc);
-    markDocWeight();
-
-    enhanceContent();
-    buildOutline();
+    // 分片时首屏那批已经在 mountDocHtml 里装饰过，别再跑一遍（会重复加复制按钮）
+    if (!streaming) enhanceContent();
     hideBanner();
-    syncFindWithContent();
 
-    cancelScrollAnim();
-    endSettle(false);
-    // 有「标题 + 偏移」就先按它定位：此刻页面还是矮的，裸像素落到哪儿全看运气
-    const wanted = options.anchor ? null : options.head || priorHead;
-    const head = wanted && applyHeadOffset(wanted) ? wanted : null;
-    if (!head) {
-      if (keepScroll) {
-        scroll.scrollTo({ top: keepScroll, behavior: 'instant' });
-      } else {
-        scroll.scrollTo({ top: 0, behavior: 'instant' });
+    const afterMount = () => {
+      markDocWeight();
+      buildOutline();
+      syncFindWithContent();
+
+      cancelScrollAnim();
+      endSettle(false);
+      // 有「标题 + 偏移」就先按它定位：此刻页面还是矮的，裸像素落到哪儿全看运气
+      const wanted = options.anchor ? null : options.head || priorHead;
+      const head = wanted && applyHeadOffset(wanted) ? wanted : null;
+      if (!head) {
+        if (keepScroll) {
+          scroll.scrollTo({ top: keepScroll, behavior: 'instant' });
+        } else {
+          scroll.scrollTo({ top: 0, behavior: 'instant' });
+        }
       }
-    }
 
-    if (options.anchor) {
-      requestAnimationFrame(() => scrollToAnchor(options.anchor));
-    } else if (head) {
-      // 图表 / 图片把高度撑回来的过程中一直跟着对准
-      settleToHead(head, settleRestDone);
+      if (options.anchor) {
+        requestAnimationFrame(() => scrollToAnchor(options.anchor));
+      } else if (head) {
+        // 图表 / 图片把高度撑回来的过程中一直跟着对准
+        settleToHead(head, settleRestDone);
+      }
+      updateDiagramStatus();
+      scheduleBlockContainment();
+    };
+
+    if (!streaming) {
+      afterMount();
+    } else {
+      // 首屏先立起来；补齐后再建大纲 / 定位 —— 中途高度还在长，量了也不准
+      streaming.then((done) => {
+        if (done && state.doc === doc) afterMount();
+      });
     }
-    updateDiagramStatus();
-    scheduleBlockContainment();
   }
 
   function showDocError(message) {
+    mountToken += 1; // 取消进行中的分片挂载
     state.doc = null;
     state.mode = 'preview';
     state.sourceMode = false;
@@ -2214,54 +2368,175 @@
     buildOutline();
   }
 
-  function enhanceContent() {
-    // 代码块 & Mermaid
-    for (const pre of $$('pre', content)) {
+  /**
+   * 给正文补上交互（代码块按钮、图表占位、图片灯箱、外链图标）。
+   * `scopes` 用于分片挂载时只装饰刚插入的那一批，不传就是整篇。
+   */
+  function enhanceContent(scopes) {
+    const roots = scopes && scopes.length ? scopes : [content];
+    for (const root of roots) {
+      if (!root || !root.querySelectorAll) continue;
+      // 顶层块本身可能就是 <pre> / <img>，querySelectorAll 不含自身，补一次
+      const pick = (sel) => {
+        const list = Array.from(root.querySelectorAll(sel));
+        if (root.nodeType === 1 && root.matches(sel)) list.unshift(root);
+        return list;
+      };
+
+      // 代码块 & Mermaid
+      for (const pre of pick('pre')) {
+        const code = pre.querySelector('code');
+        if (!code) continue;
+        if (isMermaidBlock(code)) {
+          prepareDiagram(pre, code);
+          continue;
+        }
+        decorateCodeBlock(pre, code);
+      }
+
+      // 图片：点击放大 + 加载失败提示
+      for (const img of pick('img')) {
+        img.loading = 'lazy';
+        // 图片撑开高度会改变标题偏移，缓存要失效；但图片常常是滚动中陆续加载的，
+        // 每张都立刻重算会反复触发整篇布局，所以合并到一次延迟刷新。
+        img.addEventListener('load', () => {
+          scheduleOutlineResync();
+          syncBlockContainment(img);
+        }, { once: true });
+        img.addEventListener('click', (event) => {
+          event.preventDefault();
+          openImageLightbox(img.currentSrc || img.src, img.alt);
+        });
+        img.addEventListener('error', () => {
+          if (!img.isConnected) return;
+          const note = document.createElement('div');
+          note.className = 'img-broken';
+          note.textContent = `图片无法加载：${img.getAttribute('src') || ''}`;
+          img.replaceWith(note);
+        });
+      }
+
+      // 任务列表只读（预览不应回写文件，避免让人误以为可以保存勾选状态）
+      for (const box of pick('.task-list-item input[type="checkbox"]')) {
+        box.disabled = true;
+        box.title = '预览模式下不可修改';
+      }
+
+      // 外链图标
+      for (const link of pick('a[href]')) {
+        const href = link.getAttribute('href') || '';
+        if (/^https?:/i.test(href) && !link.querySelector('svg')) {
+          link.classList.add('external');
+          link.title = href;
+        }
+      }
+    }
+  }
+
+  /**
+   * 代码高亮也走懒加载：hljs 单块 2~4ms，几十块的文档全同步跑要几十毫秒，
+   * 而这些毫秒正好压在首屏出来之前。和 mermaid 一样，只高亮快进视口的块。
+   */
+  let codeObserver = null;
+  const codeQueue = [];
+  let codeDraining = false;
+
+  function codeObserverFor() {
+    if (codeObserver) return codeObserver;
+    if (typeof IntersectionObserver !== 'function') return null;
+    codeObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const pre = entry.target;
+          codeObserver.unobserve(pre);
+          queueHighlight(pre);
+        }
+      },
+      { root: scroll, rootMargin: '1500px 0px', threshold: 0 }
+    );
+    return codeObserver;
+  }
+
+  function watchHighlight(pre) {
+    if (!pre || !pre.isConnected) return;
+    const observer = codeObserverFor();
+    if (!observer) {
+      // 老内核兜底：没有 IntersectionObserver 就照旧同步高亮
+      queueHighlight(pre);
+      return;
+    }
+    observer.observe(pre);
+  }
+
+  function queueHighlight(pre) {
+    if (!pre || !pre.isConnected || pre.dataset.hl === '1') return;
+    if (codeQueue.includes(pre)) return;
+    codeQueue.push(pre);
+    void drainHighlightQueue();
+  }
+
+  async function drainHighlightQueue() {
+    if (codeDraining) return;
+    codeDraining = true;
+    try {
+      while (codeQueue.length) {
+        // 一次两块：可见的头两块当场完成，其余让出主线程，
+        // 免得一屏代码把首帧占满
+        for (let i = 0; i < 2 && codeQueue.length; i += 1) {
+          highlightPre(codeQueue.shift());
+        }
+        if (codeQueue.length) await new Promise((r) => setTimeout(r, 0));
+      }
+    } finally {
+      codeDraining = false;
+    }
+  }
+
+  function highlightPre(pre) {
+    if (!pre || !pre.isConnected || pre.dataset.hl === '1') return;
+    const code = pre.querySelector('code');
+    if (!code) {
+      pre.dataset.hl = '1';
+      return;
+    }
+    pre.dataset.hl = '1';
+    const langClass = Array.from(code.classList).find((n) => n.startsWith('language-'));
+    const lang = langClass ? langClass.slice('language-'.length) : '';
+    if (!window.hljs || !lang) return;
+    try {
+      window.hljs.highlightElement(code);
+    } catch {
+      /* 语言包缺失时忽略 */
+    }
+  }
+
+  /** 把还没高亮的代码块一次性补齐（打印 / 导出 PDF 前调用）。 */
+  function renderAllCode() {
+    if (!state.doc) return 0;
+    const pending = $$('pre', content).filter((pre) => pre.dataset.hl !== '1');
+    if (!pending.length) return 0;
+    if (codeObserver) {
+      for (const pre of pending) codeObserver.unobserve(pre);
+    }
+    codeQueue.length = 0;
+    for (const pre of pending) {
       const code = pre.querySelector('code');
-      if (!code) continue;
-      if (isMermaidBlock(code)) {
-        prepareDiagram(pre, code);
+      if (!code) {
+        pre.dataset.hl = '1';
         continue;
       }
-      decorateCodeBlock(pre, code);
-    }
-
-    // 图片：点击放大 + 加载失败提示
-    for (const img of $$('img', content)) {
-      img.loading = 'lazy';
-      // 图片撑开高度会改变标题偏移，缓存要失效；但图片常常是滚动中陆续加载的，
-      // 每张都立刻重算会反复触发整篇布局，所以合并到一次延迟刷新。
-      img.addEventListener('load', () => {
-        scheduleOutlineResync();
-        syncBlockContainment(img);
-      }, { once: true });
-      img.addEventListener('click', (event) => {
-        event.preventDefault();
-        openImageLightbox(img.currentSrc || img.src, img.alt);
-      });
-      img.addEventListener('error', () => {
-        if (!img.isConnected) return;
-        const note = document.createElement('div');
-        note.className = 'img-broken';
-        note.textContent = `图片无法加载：${img.getAttribute('src') || ''}`;
-        img.replaceWith(note);
-      });
-    }
-
-    // 任务列表只读（预览不应回写文件，避免让人误以为可以保存勾选状态）
-    for (const box of $$('.task-list-item input[type="checkbox"]', content)) {
-      box.disabled = true;
-      box.title = '预览模式下不可修改';
-    }
-
-    // 外链图标
-    for (const link of $$('a[href]', content)) {
-      const href = link.getAttribute('href') || '';
-      if (/^https?:/i.test(href) && !link.querySelector('svg')) {
-        link.classList.add('external');
-        link.title = href;
+      const langClass = Array.from(code.classList).find((n) => n.startsWith('language-'));
+      const lang = langClass ? langClass.slice('language-'.length) : '';
+      pre.dataset.hl = '1';
+      if (!window.hljs || !lang) continue;
+      try {
+        window.hljs.highlightElement(code);
+      } catch {
+        /* 忽略 */
       }
     }
+    return pending.length;
   }
 
   function decorateCodeBlock(pre, code) {
@@ -2299,13 +2574,8 @@
     });
     pre.appendChild(button);
 
-    if (window.hljs && lang) {
-      try {
-        window.hljs.highlightElement(code);
-      } catch {
-        /* 语言包缺失时忽略 */
-      }
-    }
+    // 语法高亮交给 IntersectionObserver，滚到近处再做
+    watchHighlight(pre);
   }
 
   // ---------------------------------------------------------- 编辑模式
@@ -2324,6 +2594,35 @@
     const match = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(\r?\n|$)/.exec(String(raw || ''));
     if (!match) return '';
     return match[0].replace(/\r\n/g, '\n').replace(/[ \t]*\n?$/, '');
+  }
+
+  /**
+   * 全文按需拉取。readDoc 只回渲染结果，原文在真的要看源码 / 进编辑时才取：
+   * 1 MB 的文档这样少过一次 1 MB 字符串的 IPC 与 JSON.parse，内存也少留一份。
+   */
+  let rawLoading = null;
+  async function ensureRaw() {
+    if (!state.doc) return false;
+    if (state.doc.rawLoaded) return true;
+    const path = state.doc.path;
+    if (rawLoading && rawLoading.path === path) return rawLoading.promise;
+    const promise = (async () => {
+      try {
+        const text = await call('readRaw', { path }, { timeout: 0 });
+        if (!state.doc || state.doc.path !== path) return false;
+        state.doc.raw = typeof text === 'string' ? text : '';
+        state.doc.rawLoaded = true;
+        state.sourceText = state.doc.raw;
+        return true;
+      } catch (err) {
+        toast(`读取原文失败：${err && err.message ? err.message : err}`, 'error');
+        return false;
+      } finally {
+        rawLoading = null;
+      }
+    })();
+    rawLoading = { path, promise };
+    return promise;
   }
 
   function currentMarkdown() {
@@ -2741,6 +3040,10 @@
 
   function startEdit() {
     if (!state.doc || state.mode === 'edit') return false;
+    // 预览里是懒高亮的，进编辑前补齐，免得一半代码有颜色一半没有
+    renderAllCode();
+    // 原文是按需拉的，front matter 得在这里重新抠一次（预览阶段还没有全文）
+    state.frontMatter = extractFrontMatter(state.doc.raw || '');
     // 编辑要按真实布局走：占位高度会跟着输入变化，留着反而碍事。先摘掉再拍快照，
     // 否则「还原」会把带占位高度的 HTML 塞回来。
     clearBlockContainment();
@@ -2947,11 +3250,13 @@
     }
 
     if (next === 'edit') {
+      if (!(await ensureRaw())) return false;
       startEdit();
       return true;
     }
 
     if (next === 'source') {
+      if (!(await ensureRaw())) return false;
       state.mode = 'source';
       state.sourceMode = true;
       // 刚编辑过的话 doc.raw 才是最新的
@@ -4592,8 +4897,12 @@
         const group = folder.closest('.tree-group');
         if (!group) return;
         group.classList.toggle('open');
-        if (group.classList.contains('open')) state.expanded.add(group.dataset.path);
-        else state.expanded.delete(group.dataset.path);
+        if (group.classList.contains('open')) {
+          materializeGroup(group);
+          state.expanded.add(group.dataset.path);
+        } else {
+          state.expanded.delete(group.dataset.path);
+        }
         persistExpanded();
       }
     });

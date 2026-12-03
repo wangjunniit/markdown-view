@@ -95,6 +95,16 @@ pub fn on_ipc(body: &str, proxy: EventLoopProxy<UserEvent>) {
                 serde_json::to_value(doc).map_err(|e| e.to_string())
             });
         }
+        "readRaw" => {
+            // 预览只传渲染结果，全文留到进源码视图 / 编辑时再取
+            let Some(path) = arg_string(&args, "path") else {
+                return respond(&proxy, id, Err("缺少参数 path".to_string()));
+            };
+            spawn(proxy, id, move || {
+                let text = workspace::read_raw(&PathBuf::from(path))?;
+                Ok(Value::String(text))
+            });
+        }
         "openPath" => {
             let Some(path) = arg_string(&args, "path") else {
                 return respond(&proxy, id, Err("缺少参数 path".to_string()));

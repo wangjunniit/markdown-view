@@ -407,7 +407,9 @@ pub fn read_doc(path: &Path, root: &Path) -> Result<Doc, String> {
         dir: path_string(dir),
         root: path_string(root),
         html: rendered.html,
-        raw: text,
+        // 全文不再随文档一起传：1 MB 的文档这样要过一次 2 MB 以上的 JSON。
+        // 只在进入源码视图 / 编辑模式时由 read_raw 按需取。
+        raw: String::new(),
         words: rendered.words,
         lines: rendered.lines,
         bytes: meta.len(),
@@ -416,6 +418,23 @@ pub fn read_doc(path: &Path, root: &Path) -> Result<Doc, String> {
         encoding,
         bom,
         title,
+    })
+}
+
+/// 只取原文（预览不再随文档一起传全文，进入源码视图 / 编辑时才按需拉取）。
+pub fn read_raw(path: &Path) -> Result<String, String> {
+    let file = canonical(path)?;
+    let meta = fs::metadata(&file)
+        .map_err(|err| format!("无法读取文件信息：{}（{}）", file.display(), err))?;
+    if !meta.is_file() {
+        return Err("目标不是文件".to_string());
+    }
+    let bytes = fs::read(&file).map_err(|err| format!("读取文件失败：{}（{}）", file.display(), err))?;
+    let (text, _, _) = decode_text(&bytes);
+    Ok(if text.contains("\r\n") {
+        text.replace("\r\n", "\n")
+    } else {
+        text
     })
 }
 
