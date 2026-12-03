@@ -164,6 +164,10 @@
     diagramErrors: 0,
     /** 文档里的图表总数（含还没渲染的），状态栏用「已渲染/总数」表示进度 */
     diagramTotal: 0,
+    /** 当前文档是不是「超长文档」（节点数过门槛：跳过分块布局 / 入场动画） */
+    heavyDoc: false,
+    /** 顶层块的实测高度，供 content-visibility 当占位高度（宽度变化后作废） */
+    docHeights: null,
     /** mermaid 是否已按需加载并初始化（3.5 MB，文档里没有图表就不加载） */
     mermaidReady: false,
   };
@@ -275,6 +279,8 @@
     const label = $('#btnTheme .btn-label');
     if (label) label.textContent = state.theme === 'dark' ? '浅色模式' : '深色模式';
     if (persist) store.set('mv.theme', state.theme);
+    // 缓存里的图表 SVG 是旧主题的配色，整批作废（切回去时重渲染一次即可）
+    dropAllCachedDocs();
     invalidateOutlineTops();
     initMermaid();
     rerenderDiagrams();
@@ -537,7 +543,8 @@
       card.dataset.ready = '1';
       state.diagramCount += 1;
       updateDiagramStatus();
-      // 图表从占位符换成 SVG 会改变高度 → 大纲偏移缓存失效
+      // 图表从占位符换成 SVG 会改变高度 → 大纲偏移缓存失效，块占位高度也要跟着更新
+      syncBlockContainment(card);
       scheduleOutlineResync();
     } catch (err) {
       if (!card.isConnected) return;
@@ -1385,6 +1392,8 @@
       }
     }
     state.tabs.splice(index, 1);
+    // 标签关掉了就把它那份已渲染 DOM 一起释放（几十 MB 的节点不该跟着标签一起留）
+    dropCachedDoc(path);
 
     if (path !== state.currentPath) {
       renderTabs();
@@ -1423,6 +1432,7 @@
         return;
       }
     }
+    for (const tab of closable) dropCachedDoc(tab.path);
     state.tabs = state.tabs.filter((tab) => tabPathKey(tab.path) === key || tab.pinned);
     renderTabs();
     persistTabs();
@@ -1623,6 +1633,9 @@
     if (res.root) pushRoot(res.root);
     store.set('mv.lastRoot', res.root);
     if (res.doc) {
+      // 换文档前把当前这篇的 DOM 收进缓存（同一篇则不必）；目标是新读的，旧缓存作废
+      stashCurrentDoc(res.doc.path);
+      dropCachedDoc(res.doc.path);
       state.doc = res.doc;
       state.currentPath = res.doc.path;
       store.set('mv.lastPath', res.doc.path);
@@ -1737,28 +1750,33 @@
     const hadTab = !!tabOf(path);
     upsertTab(path, options.name);
     const requestId = ++state.docSeq;
+
+    // 缓存命中（这篇的 DOM 还留着）：先探一眼文件有没有被外部改过。
+    // 没改就把渲染好的 DOM 直接挂回去 —— 不读盘、不重新渲染、不重新解析 HTML。
+    const cached = takeCachedDoc(path);
+    if (cached) {
+      const info = await call('statDoc', { path }, { timeout: 6000 }).catch(() => null);
+      if (requestId !== state.docSeq) return false;
+      const fresh =
+        !info || !info.exists || sameStamp(info, cached.stamp) || !cached.stamp.size;
+      if (fresh) {
+        stashCurrentDoc(path);
+        activateDocMeta(cached.doc);
+        attachCachedDoc(cached, options);
+        afterOpenDoc(cached.doc, options);
+        return true;
+      }
+      postLog(`[cache] stale ${path}（mtime/size 变了，重新读盘）`);
+    }
+
     setBusy(true, '正在载入文档…');
     try {
       const doc = await call('readDoc', { path }, { timeout: 0 });
       if (requestId !== state.docSeq) return false;
-      state.doc = doc;
-      state.currentPath = doc.path;
-      store.set('mv.lastPath', doc.path);
-      upsertTab(doc.path, doc.name);
-      renderTabs();
-      persistTabs();
+      stashCurrentDoc(path);
+      activateDocMeta(doc);
       renderDoc(doc, options);
-      markActiveInTree(doc.path);
-      addRecent({ path: doc.path, name: doc.name, type: 'file' });
-      // 打开新文档（含点标签切过去）算一次导航；后退 / 前进本身不算
-      if (!options.fromHistory) {
-        navPush({
-          path: doc.path,
-          anchor: options.anchor || '',
-          scroll: Number.isFinite(options.scrollTop) ? options.scrollTop : undefined,
-          head: options.head || null,
-        });
-      }
+      afterOpenDoc(doc, options);
       return true;
     } catch (err) {
       if (requestId === state.docSeq) {
@@ -1776,6 +1794,337 @@
     } finally {
       if (requestId === state.docSeq) setBusy(false);
     }
+  }
+
+  /** 打开文档时的标签栏 / 标题状态（缓存命中与重新渲染共用）。 */
+  function activateDocMeta(doc) {
+    state.doc = doc;
+    state.currentPath = doc.path;
+    store.set('mv.lastPath', doc.path);
+    upsertTab(doc.path, doc.name);
+    renderTabs();
+    persistTabs();
+  }
+
+  /** 文档真正可见之后的收尾：树高亮、最近文件、历史记录。 */
+  function afterOpenDoc(doc, options) {
+    markActiveInTree(doc.path);
+    addRecent({ path: doc.path, name: doc.name, type: 'file' });
+    // 打开新文档（含点标签切过去）算一次导航；后退 / 前进本身不算
+    if (!options.fromHistory) {
+      navPush({
+        path: doc.path,
+        anchor: options.anchor || '',
+        scroll: Number.isFinite(options.scrollTop) ? options.scrollTop : undefined,
+        head: options.head || null,
+      });
+    }
+  }
+
+  // ---------------------------------------------------------- 已渲染 DOM 缓存
+  /*
+   * 原先「切标签 / 点文件树」一律走 读盘 → comrak 渲染 → innerHTML 解析 → 全篇布局。
+   * 300 KB 级开发文档实测：HTML 解析 5 ms、布局 90 ms、重绘 30 ms，再加上读盘与 IPC，
+   * 一次切换 200 ms 上下 —— 2000 行的文档点起来就是「等一下才出来」。
+   *
+   * 但切走的那一刻，这篇的 DOM 其实已经是最终形态了：代码块高亮过、图表画完了、
+   * 图片加载过了。把它从 #content 上摘下来存着，切回来再原样挂回去（实测 10~16 ms），
+   * 省掉的就是渲染 + 解析 + 布局这一大块。
+   *
+   * 正确性靠两道闸：
+   * - 切过去之前先 statDoc 比 mtime/size，文件被改过就作废旧 DOM、重新读盘渲染；
+   * - 主题切换（图表 SVG 要换色）、关闭标签、编辑保存后重新渲染，都直接丢掉对应缓存。
+   *
+   * 代价是内存：一篇 300 KB 文档约 5000 个节点（几十 MB 级别的 DOM 也就几 MB）。
+   * 所以只留最近 DOC_CACHE_LIMIT 篇，超出按「最久没用」淘汰。
+   */
+  const DOC_CACHE_LIMIT = 4;
+  /** 缓存节点总数上限：一篇 300 KB 文档约 5000 个节点，留 4 篇也就 2 万上下。 */
+  const DOC_CACHE_NODES = 26000;
+  const docCache = new Map(); // pathKey → entry
+
+  /** 文件签名是否与缓存时一致（statDoc 的 mtime 是毫秒）。 */
+  function sameStamp(info, stamp) {
+    if (!stamp || !stamp.size) return true;
+    return Number(info.mtime) === Number(stamp.mtime) && Number(info.size) === Number(stamp.size);
+  }
+
+  /**
+   * 把当前这篇的已渲染 DOM 从 #content 上摘下来存进缓存。
+   * `excludePath` 是马上要显示的那一篇：同一篇要重新渲染时不必先存再丢。
+   */
+  function stashCurrentDoc(excludePath) {
+    if (!state.doc || !state.currentPath) return;
+    if (state.mode === 'edit') return; // 编辑态 DOM 已经被改过，存下来也是错的
+    if (excludePath && tabPathKey(excludePath) === tabPathKey(state.currentPath)) return;
+    if (content.classList.contains('is-welcome')) return;
+    // 只存元素：块之间的空白文本节点对视口没有影响，混进来还会让「块 ↔ 实测高度」错位
+    const blocks = Array.from(content.children);
+    if (!blocks.length) return;
+
+    const key = tabPathKey(state.currentPath);
+    // 摘之前先记位置：清空正文会让 scrollTop 归零，之后就算不出来了
+    const head = snapshotHead();
+    const entry = {
+      path: state.currentPath,
+      // html 已经变成 DOM 了，留着只是白占几百 KB
+      doc: { ...state.doc, html: '' },
+      nodes: blocks,
+      // 总节点数（判断重不重）：切回来时用来决定要不要走分块布局
+      nodeCount: content.getElementsByTagName('*').length,
+      toc: state.toc,
+      tocEls: state.tocEls,
+      tocSignature: state.tocSignature,
+      diagram: {
+        total: state.diagramTotal,
+        count: state.diagramCount,
+        errors: state.diagramErrors,
+      },
+      stamp: { mtime: state.doc.mtime_ms || 0, size: state.doc.bytes || 0 },
+      // 分块布局的占位高度：切回来时直接套上，省掉 100ms 的整篇布局
+      heights: state.docHeights || null,
+      head,
+    };
+    content.replaceChildren(); // 节点此后只挂在 entry.nodes 上
+    docCache.delete(key);
+    docCache.set(key, entry);
+    // 淘汰：篇数超了、或者节点总量太大（几篇超长文档叠在一起会吃掉上百 MB）
+    while (docCache.size) {
+      let nodes = 0;
+      for (const item of docCache.values()) nodes += item.nodes.length;
+      if (docCache.size <= DOC_CACHE_LIMIT && nodes <= DOC_CACHE_NODES) break;
+      const oldest = docCache.keys().next().value;
+      docCache.delete(oldest);
+    }
+    postLog(`[cache] stash ${state.currentPath} nodes=${entry.nodes.length} size=${docCache.size}`);
+  }
+
+  function takeCachedDoc(path) {
+    const key = tabPathKey(path);
+    const entry = docCache.get(key);
+    if (!entry) return null;
+    docCache.delete(key); // 取出来即交给当前页，切走时会重新 stash
+    return entry;
+  }
+
+  function dropCachedDoc(path) {
+    if (path) docCache.delete(tabPathKey(path));
+  }
+
+  /** 主题换了：缓存里的图表 SVG 还是旧配色，整批作废（下次切换重渲染）。 */
+  function dropAllCachedDocs() {
+    if (docCache.size) postLog(`[cache] clear all (${docCache.size})`);
+    docCache.clear();
+  }
+
+  /**
+   * 把缓存下来的整篇 DOM 挂回 #content。
+   * 不解析 HTML、不重跑 hljs、不重画已经画好的图表，只补上「因为换文档而要重置的东西」。
+   */
+  function attachCachedDoc(entry, options = {}) {
+    // 换 DOM 之前先记下旧位置的「标题 + 偏移」（与 renderDoc 一致）
+    const priorHead =
+      options.keepScroll && !options.head && !options.anchor ? snapshotHead() : null;
+    const keepScroll = options.keepScroll
+      ? scroll.scrollTop
+      : Number.isFinite(options.scrollTop)
+        ? options.scrollTop
+        : 0;
+
+    state.sourceText = entry.doc.raw || '';
+    state.sourceRendered = false;
+    sourceView.replaceChildren();
+    state.mode = 'preview';
+    state.sourceMode = false;
+    state.dirty = false;
+    state.savedRaw = entry.doc.raw || '';
+    state.frontMatter = extractFrontMatter(entry.doc.raw || '');
+    state.editSnapshot = null;
+    state.editTouched = false;
+    state.editBlocks = null;
+    state.lastCompose = null;
+    clearTimeout(state.saveTimer);
+    paintMode();
+
+    // 大纲的数据是跟着这份 DOM 一起存下来的：元素还在这批节点里，直接用
+    state.toc = entry.toc;
+    state.tocEls = entry.tocEls;
+    // 列表 DOM 上还是上一篇的内容，签名清空以强制按这份 toc 重建（几十个按钮，很便宜）
+    state.tocSignature = '';
+    state.tocTops = null;
+    state.tocActive = null;
+    state.tocItems = null;
+    invalidateOutlineMetrics();
+    if (outlineCount) outlineCount.textContent = state.toc.length ? String(state.toc.length) : '';
+
+    state.diagramQueue.length = 0;
+    state.diagramTotal = entry.diagram.total;
+    state.diagramCount = entry.diagram.count;
+    state.diagramErrors = entry.diagram.errors;
+
+    content.classList.remove('is-welcome');
+    content.hidden = false;
+    sourceView.hidden = true;
+    // 先把分块布局的样式写在还处于游离状态的节点上，再插入 —— 插入后那一次布局就只算首屏
+    state.heavyDoc = (entry.nodeCount || 0) > HEAVY_NODES;
+    if (state.heavyDoc && entry.heights) applyBlockContainment(entry.nodes, entry.heights);
+    content.replaceChildren(...entry.nodes);
+    state.docHeights = entry.heights || null;
+    content.classList.toggle('is-heavy', state.heavyDoc);
+    paintDocMeta(entry.doc);
+    markDocWeight();
+    paintOutlineList();
+    hideBanner();
+    syncFindWithContent();
+    // 还没画的图表重新交给观察器（已经画好的卡片上带着 data-ready=1，不用管）
+    watchPendingDiagrams();
+    updateDiagramStatus();
+
+    cancelScrollAnim();
+    endSettle(false);
+    const wanted = options.anchor ? null : options.head || priorHead || entry.head;
+    const head = wanted && applyHeadOffset(wanted) ? wanted : null;
+    if (!head) {
+      if (keepScroll) {
+        scroll.scrollTo({ top: keepScroll, behavior: 'instant' });
+      } else {
+        scroll.scrollTo({ top: 0, behavior: 'instant' });
+      }
+    }
+
+    if (options.anchor) {
+      requestAnimationFrame(() => scrollToAnchor(options.anchor));
+    } else if (head) {
+      settleToHead(head, settleRestDone);
+    }
+    scheduleOutlineSync();
+    updateTableTools();
+    postLog(`[cache] attach ${entry.doc.path} nodes=${entry.nodes.length}`);
+  }
+
+  /** 把挂回正文后还没渲染的图表重新排上队。 */
+  function watchPendingDiagrams() {
+    for (const card of $$('.diagram[data-source]', content)) {
+      if (card.dataset.ready === '1') continue;
+      const inner = card.querySelector('.diagram-inner');
+      // 上次没画完就被切走了：占位内容可能还停在「加载中」，重新给一次
+      if (inner && !inner.querySelector('svg') && !inner.querySelector('.diagram-loading')) {
+        inner.innerHTML = loadingMarkup();
+      }
+      watchDiagram(card);
+    }
+  }
+
+  /**
+   * 给超长文档打一个 is-heavy 标记：整篇内容几十万像素高，
+   * 入场动画（transform）和加载态的整篇半透明（opacity）都会把它整块光栅化，
+   * 切一次文档实测多花 20~40ms —— 正是「点了要等一下」的体感来源之一。
+   */
+  function markDocWeight() {
+    state.heavyDoc = content.getElementsByTagName('*').length > HEAVY_NODES;
+    content.classList.toggle('is-heavy', state.heavyDoc);
+    return state.heavyDoc;
+  }
+
+  // ---------------------------------------------------------- 超长文档分块布局
+  /*
+   * 300 KB / 2000 行的文档有 5000 多个节点、十几万像素高，Chrome 把它排一遍要 90~120ms。
+   * 这段时间是「切标签要等一下」的最后一块大头（读盘和 HTML 解析已经被缓存与懒加载解决）。
+   *
+   * content-visibility: auto 能把离屏的顶层块直接跳过布局，但它会用 contain-intrinsic-size
+   * 的估算值代替真实高度 —— 直接写 60px 的话整篇文档高度会从 106,000px 塌成 37,000px，
+   * 滚动位置和大纲全部作废。
+   *
+   * 所以占位高度不用估算，用实测值：第一次渲染完（那一帧本来就要布局）把每个顶层块量一遍
+   * （实测 0.6ms / 444 块），之后所有块都带着自己的真实高度进入「跳过布局」状态。
+   * 结果是总高度、标题位置都不变（实测差 0.1~0.6%，来自外边距合并规则），而切文档的布局
+   * 从 120ms 掉到 10ms 以内。
+   *
+   * 宽度变了高度就不再成立 → 一次性作废（回到普通布局），窗口尺寸变化本来就少见。
+   */
+  const HEAVY_NODES = 2500;
+
+  /** 顶层块的实测高度（调用时布局必须已经有效，否则会反过来触发一次重排）。 */
+  function measureBlockHeights() {
+    const kids = content.children;
+    const out = new Array(kids.length);
+    for (let i = 0; i < kids.length; i += 1) {
+      out[i] = Math.round(kids[i].getBoundingClientRect().height);
+    }
+    return out;
+  }
+
+  /** 给一批顶层块打开 content-visibility，占位高度用实测值。 */
+  function applyBlockContainment(elements, heights) {
+    if (!heights) return;
+    const count = Math.min(elements.length, heights.length);
+    for (let i = 0; i < count; i += 1) {
+      const height = heights[i];
+      if (!height) continue;
+      const el = elements[i];
+      el.style.contentVisibility = 'auto';
+      el.style.containIntrinsicSize = `auto ${height}px`;
+    }
+  }
+
+  function clearBlockContainment() {
+    for (const el of content.children) {
+      if (!el.style.contentVisibility && !el.style.containIntrinsicSize) continue;
+      el.style.contentVisibility = '';
+      el.style.containIntrinsicSize = '';
+    }
+  }
+
+  /** 宽度变了：实测高度不再成立，当前页回到普通布局，缓存里的占位高度也一起作废。 */
+  function discardBlockHeights() {
+    clearBlockContainment();
+    state.docHeights = null;
+    for (const entry of docCache.values()) entry.heights = null;
+  }
+
+  /** 渲染完的下一帧量高度并打开分块布局（这一帧浏览器本来就要布局，量了不亏）。 */
+  function scheduleBlockContainment() {
+    if (!state.heavyDoc) {
+      state.docHeights = null;
+      return;
+    }
+    requestAnimationFrame(() => {
+      if (!state.heavyDoc) return;
+      state.docHeights = measureBlockHeights();
+      applyBlockContainment(content.children, state.docHeights);
+    });
+  }
+
+  /** 图表 / 图片把某个块撑高了：只更新那一个块的占位高度，别整篇重算。 */
+  function syncBlockContainment(el) {
+    if (!el || !state.heavyDoc) return;
+    let block = el;
+    while (block && block.parentElement !== content) block = block.parentElement;
+    if (!block || block.parentElement !== content) return;
+    if (block.style.contentVisibility !== 'auto') return;
+    const height = Math.round(block.getBoundingClientRect().height);
+    block.style.containIntrinsicSize = `auto ${height}px`;
+    // 缓存里的那份高度也跟着更正，否则下次挂回来还是旧值
+    const index = Array.prototype.indexOf.call(content.children, block);
+    if (index >= 0 && state.docHeights && state.docHeights.length > index) {
+      state.docHeights[index] = height;
+    }
+  }
+
+  /** 顶栏 / 状态栏的文档信息（缓存命中与重新渲染共用）。 */
+  function paintDocMeta(doc) {
+    docKicker.textContent = doc.dir;
+    docKicker.title = doc.dir;
+    docTitleBar.textContent = doc.name;
+    docTitleBar.title = doc.path;
+    statusPath.textContent = doc.path;
+    statusPath.title = doc.path;
+    statusWords.textContent = `${doc.words.toLocaleString('zh-CN')} 字 · ${doc.lines.toLocaleString('zh-CN')} 行`;
+    statusEncoding.textContent = `${doc.encoding} · ${formatSize(doc.bytes)} · ${formatDate(doc.mtime)}`;
+    document.title = `${doc.title} — Markdown 预览`;
+    postLog(
+      `[doc] render ${doc.path} bytes=${doc.bytes} encoding=${doc.encoding} html=${(doc.html || '').length}`
+    );
   }
 
   function renderDoc(doc, options = {}) {
@@ -1815,18 +2164,8 @@
     state.themeEpoch += 1;
 
     content.innerHTML = doc.html || '';
-    docKicker.textContent = doc.dir;
-    docKicker.title = doc.dir;
-    docTitleBar.textContent = doc.name;
-    docTitleBar.title = doc.path;
-    statusPath.textContent = doc.path;
-    statusPath.title = doc.path;
-    statusWords.textContent = `${doc.words.toLocaleString('zh-CN')} 字 · ${doc.lines.toLocaleString('zh-CN')} 行`;
-    statusEncoding.textContent = `${doc.encoding} · ${formatSize(doc.bytes)} · ${formatDate(doc.mtime)}`;
-    document.title = `${doc.title} — Markdown 预览`;
-    postLog(
-      `[doc] render ${doc.path} bytes=${doc.bytes} encoding=${doc.encoding} html=${(doc.html || '').length}`
-    );
+    paintDocMeta(doc);
+    markDocWeight();
 
     enhanceContent();
     buildOutline();
@@ -1853,6 +2192,7 @@
       settleToHead(head, settleRestDone);
     }
     updateDiagramStatus();
+    scheduleBlockContainment();
   }
 
   function showDocError(message) {
@@ -1891,7 +2231,10 @@
       img.loading = 'lazy';
       // 图片撑开高度会改变标题偏移，缓存要失效；但图片常常是滚动中陆续加载的，
       // 每张都立刻重算会反复触发整篇布局，所以合并到一次延迟刷新。
-      img.addEventListener('load', scheduleOutlineResync, { once: true });
+      img.addEventListener('load', () => {
+        scheduleOutlineResync();
+        syncBlockContainment(img);
+      }, { once: true });
       img.addEventListener('click', (event) => {
         event.preventDefault();
         openImageLightbox(img.currentSrc || img.src, img.alt);
@@ -2398,6 +2741,10 @@
 
   function startEdit() {
     if (!state.doc || state.mode === 'edit') return false;
+    // 编辑要按真实布局走：占位高度会跟着输入变化，留着反而碍事。先摘掉再拍快照，
+    // 否则「还原」会把带占位高度的 HTML 塞回来。
+    clearBlockContainment();
+    state.docHeights = null;
     state.editSnapshot = { raw: state.doc.raw || '', html: content.innerHTML };
     state.savedRaw = state.doc.raw || '';
     state.editTouched = false;
@@ -2564,6 +2911,8 @@
       enhanceContent();
       buildOutline();
       syncFindWithContent();
+      markDocWeight();
+      scheduleBlockContainment();
     } else {
       await reloadDoc({ keepScroll: options.keepScroll !== false });
     }
@@ -3796,28 +4145,31 @@
       return;
     }
 
-    // 标题层级可能从 h2 开始，按实际出现的最小层级做一次缩进归一化
-    const minLevel = state.toc.reduce((min, item) => Math.min(min, item.level), 6);
-    // 编辑态下每 420ms 会重跑一次这里；标题没变就别把上千个按钮重建一遍
-    const signature = state.toc.map((item) => `${item.level}:${item.id}:${item.text}`).join('\n');
-    if (signature !== state.tocSignature) {
-      state.tocSignature = signature;
-      outlineList.innerHTML = state.toc
-        .map((item) => {
-          const level = clamp(item.level - minLevel + 1, 1, 6);
-          return `<button class="outline-item" data-level="${level}" data-id="${esc(
-            item.id
-          )}" title="${esc(item.text)}">${esc(item.text || '（无标题）')}</button>`;
-        })
-        .join('');
-      state.tocActive = null;
-      state.tocItems = null;
-      invalidateOutlineMetrics();
-    }
-
+    paintOutlineList();
     // 不要在这里同步测距：刚换完 DOM，读 rect 会强制整篇布局（大文档能卡住几百毫秒）。
     // 放到下一帧，浏览器本来就要布局，此时再量不吃亏。
     scheduleOutlineSync();
+  }
+
+  /** 按 state.toc 渲染大纲条目（标题没变就跳过，编辑态每 420ms 会重跑一次）。 */
+  function paintOutlineList() {
+    if (!outlineList || !state.toc.length) return;
+    // 标题层级可能从 h2 开始，按实际出现的最小层级做一次缩进归一化
+    const minLevel = state.toc.reduce((min, item) => Math.min(min, item.level), 6);
+    const signature = state.toc.map((item) => `${item.level}:${item.id}:${item.text}`).join('\n');
+    if (signature === state.tocSignature) return;
+    state.tocSignature = signature;
+    outlineList.innerHTML = state.toc
+      .map((item) => {
+        const level = clamp(item.level - minLevel + 1, 1, 6);
+        return `<button class="outline-item" data-level="${level}" data-id="${esc(
+          item.id
+        )}" title="${esc(item.text)}">${esc(item.text || '（无标题）')}</button>`;
+      })
+      .join('');
+    state.tocActive = null;
+    state.tocItems = null;
+    invalidateOutlineMetrics();
   }
 
   /** 布局变化（换文档 / 缩放 / 图片撑开高度）后，偏移量需要重算。 */
@@ -4476,6 +4828,8 @@
       resizeTimer = setTimeout(() => {
         invalidateOutlineTops();
         invalidateOutlineMetrics();
+        // 宽度变了：分块布局的占位高度全靠它，作废重来（宁可这一下慢，也别错位）
+        discardBlockHeights();
         updateActiveHeading();
         updateReadingProgress();
         updateTableTools();

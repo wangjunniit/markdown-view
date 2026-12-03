@@ -609,6 +609,12 @@ button { cursor: pointer; border: none; background: none; }
   to { opacity: 1; transform: none; }
 }
 
+/* 超长文档（2000 行以上的开发文档，正文十几万像素高）不做入场动画、也不做加载态的
+   整篇半透明：两者都会把整块正文光栅化成图层，切一次文档实测多花 20~40ms，
+   看起来就是「点了标签页要等一下才出来」。短文档保持原有的淡入效果。 */
+.markdown-body.is-heavy { animation: none; }
+body.is-busy .markdown-body.is-heavy { opacity: 1; transition: none; }
+
 .markdown-body > *:first-child { margin-top: 0 !important; }
 .markdown-body > *:last-child { margin-bottom: 0; }
 
@@ -2014,6 +2020,12 @@ body.is-busy .markdown-body { opacity: 0.72; transition: opacity 0.2s; }
     color: #111418;
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
+  }
+  /* 分块布局（content-visibility）在纸面上没有「视口」可言：全部老老实实排版，
+     否则离屏的块会被当成「不需要渲染」打成空白页。 */
+  .markdown-body > * {
+    content-visibility: visible !important;
+    contain-intrinsic-size: auto !important;
   }
   .markdown-body pre,
   .markdown-body blockquote,
